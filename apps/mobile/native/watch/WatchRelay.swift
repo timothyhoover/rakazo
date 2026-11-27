@@ -1,6 +1,8 @@
 import Foundation
 import OSLog
+import Security
 import UIKit
+import ImageIO
 import WatchConnectivity
 
 /// Uses the phone's existing session and server. Credentials never cross WatchConnectivity.
@@ -16,6 +18,9 @@ final class WatchRelay: NSObject, WCSessionDelegate {
   private var scopedSession: RakazoSession?
   private var spaceId: String?
   private var chats: [WatchChat] = []
+  /// Where each chat's last read left off, so a wait hears only what came after it.
+  private var cursors: [String: Int] = [:]
+  private var waiting: Task<Bool, Error>?
 
   private enum Change: String { case chat, roster, space, sessionUnavailable, sessionReady }
 
@@ -23,6 +28,17 @@ final class WatchRelay: NSObject, WCSessionDelegate {
     guard WCSession.isSupported() else { return }
     WCSession.default.delegate = self
     WCSession.default.activate()
+    keepSessionReadableWhileLocked()
+    // Leaving the foreground comes before the lock, so items the app created meanwhile
+    // (a new Space choice, server headers) are covered too.
+    for name in [
+      UIApplication.protectedDataDidBecomeAvailableNotification,
+      UIApplication.willResignActiveNotification,
+    ] {
+      _ = NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil) {
+        [weak self] _ in DispatchQueue.main.async { self?.keepSessionReadableWhileLocked() }
+      }
+    }
     // The relay lives for the process. Enqueue session changes in order without making
     // the React Native thread wait on the main queue.
     _ = NotificationCenter.default.addObserver(
@@ -36,6 +52,7 @@ final class WatchRelay: NSObject, WCSessionDelegate {
   }
 
   private func chatChanged(_ change: Change, selectedSpace: String?) {
+    keepSessionReadableWhileLocked()
     switch change {
     case .sessionUnavailable:
       sessionReady = false
@@ -55,12 +72,33 @@ final class WatchRelay: NSObject, WCSessionDelegate {
     publishRevision()
   }
 
+  /// The watch asks while the iPhone sleeps, so the session items expo-secure-store saved as
+  /// readable only while unlocked become readable after the first unlock. A new sign-in saves
+  /// fresh items, so this runs again on every session change.
+  private func keepSessionReadableWhileLocked() {
+    let keys = ["rakazo.session_token", "rakazo.api_base", "rakazo.space_id", "rakazo.server_headers"]
+    for key in keys {
+      for service in ["app:no-auth", "app"] {
+        let query: [String: Any] = [
+          kSecClass as String: kSecClassGenericPassword,
+          kSecAttrService as String: service,
+          kSecAttrAccount as String: Data(key.utf8),
+        ]
+        SecItemUpdate(
+          query as CFDictionary,
+          [kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock] as CFDictionary)
+      }
+    }
+  }
+
   private func clearScope() {
     identityRevision = UUID()
     scope = nil
     scopedSession = nil
     spaceId = nil
     chats = []
+    cursors = [:]
+    waiting?.cancel()
   }
 
   private func publishRevision() {
@@ -93,6 +131,11 @@ final class WatchRelay: NSObject, WCSessionDelegate {
     replyHandler: @escaping (Data) -> Void
   ) {
     Task { @MainActor in
+      // A watch message wakes the app in the background; finish the answer before it suspends.
+      let background = UIApplication.shared.beginBackgroundTask(withName: "WatchRequest") {
+        self.waiting?.cancel()
+      }
+      defer { UIApplication.shared.endBackgroundTask(background) }
       var response: WatchReply
       do {
         guard data.count <= 32_768 else { throw WatchFailure.rejected }
@@ -118,9 +161,14 @@ final class WatchRelay: NSObject, WCSessionDelegate {
   }
 
   private func currentSession() throws -> RakazoSession {
-    guard UIApplication.shared.isProtectedDataAvailable else { throw WatchFailure.unlockPhone }
     guard sessionReady else { throw WatchFailure.signIn }
-    let session = try RakazoSession.load()
+    let session: RakazoSession
+    do {
+      session = try RakazoSession.load()
+    } catch MessageBotError.signedOut where !UIApplication.shared.isProtectedDataAvailable {
+      // Before the first unlock after a restart, the Keychain stays closed.
+      throw WatchFailure.unlockPhone
+    }
     guard let selectedSpace else { return session }
     // The app announces its selection before the Keychain write completes.
     return RakazoSession(
@@ -151,10 +199,33 @@ final class WatchRelay: NSObject, WCSessionDelegate {
       }
       let entries = list.current.bots.map { (WatchChat.Kind.bot, $0) }
         + list.current.groups.map { (WatchChat.Kind.group, $0) }
-      chats = entries.filter { $0.1.archivedAt == nil }
+      var avatarBudget = 16_000
+      var rows = entries.filter { $0.1.archivedAt == nil }
         .sorted { $0.1.updatedAt > $1.1.updatedAt }
-        .map { WatchChat(kind: $0.0, id: $0.1.id, name: $0.1.name) }
-      return WatchReply(scope: scope, chats: chats)
+        .prefix(60)
+        .map { kind, entry in
+          var row = WatchChatRow(
+            chat: WatchChat(kind: kind, id: entry.id, name: entry.name),
+            preview: String(entry.preview?.prefix(100) ?? ""), updatedAt: entry.updatedAt)
+          if let color = entry.color {
+            row.color = watchColor(color)
+            if let avatar = watchAvatar(color), avatar.count <= avatarBudget {
+              avatarBudget -= avatar.count
+              row.avatar = avatar
+            }
+          }
+          return row
+        }
+      // A watch message carries about 64 KB: drop pictures, then the oldest chats, to fit.
+      let encoder = JSONEncoder()
+      while let data = try? encoder.encode(WatchReply(scope: scope, chats: rows)),
+        data.count > 60_000, !rows.isEmpty
+      {
+        if let index = rows.lastIndex(where: { $0.avatar != nil }) { rows[index].avatar = nil }
+        else { rows.removeLast() }
+      }
+      chats = rows.map(\.chat)
+      return WatchReply(scope: scope, chats: rows)
     }
 
     guard let scope, request.scope == scope, let scopedSession, sameSession(scopedSession, session),
@@ -165,11 +236,29 @@ final class WatchRelay: NSObject, WCSessionDelegate {
     if request.action == .thread {
       let thread = try await readThread(target, session: session, spaceId: spaceId)
       try verify(session, revision: revision)
+      cursors[chat.id] = thread.cursor
       return WatchReply(
         messages: thread.watchMessages(for: userId),
         botWorking: thread.activeRuns?.contains {
           ["queued", "leased", "running"].contains($0.status)
         } == true)
+    }
+
+    if request.action == .wait {
+      // Without a read to start from, the watch reads first.
+      guard let cursor = cursors[chat.id] else { return WatchReply(changed: true) }
+      // The watch shows one chat at a time, so a new wait replaces the last.
+      waiting?.cancel()
+      let wait = Task {
+        // Under the time a watch message and a background wake allow.
+        try await session.waitForThreadEvent(
+          target, after: cursor, spaceId: spaceId, timeout: 20
+        ) { Self.changes.contains($0.type) }
+      }
+      waiting = wait
+      let changed = try await wait.value
+      try verify(session, revision: revision)
+      return WatchReply(changed: changed ? true : nil)
     }
 
     guard let text = request.text?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -197,11 +286,17 @@ final class WatchRelay: NSObject, WCSessionDelegate {
       input["messageId"] = message.id
       input["answer"] = text
       try await write("threads/answer", input, session: session, spaceId: spaceId, failure: .answerUnconfirmed)
-    case .chats, .thread:
+    case .chats, .thread, .wait:
       throw WatchFailure.rejected
     }
     return WatchReply()
   }
+
+  /// Events after which the watch's copy of a chat is out of date.
+  private static let changes: Set<String> = [
+    "thread.message.created", "thread.message.updated", "thread.cleared", "thread.ask", "run.waiting_input",
+    "run.completed", "run.failed", "run.cancelled", "computer.takeover.requested",
+  ]
 
   private func readThread(
     _ target: [String: String], session: RakazoSession, spaceId: String
@@ -211,6 +306,30 @@ final class WatchRelay: NSObject, WCSessionDelegate {
     } catch MessageBotError.rejected(let status, _) where status == 403 || status == 404 {
       throw WatchFailure.reload
     }
+  }
+
+  /// The six-digit hex a bot's color starts with, if it is a color.
+  private func watchColor(_ value: String) -> String? {
+    guard let match = value.range(of: #"^#([0-9a-fA-F]{6}|[0-9a-fA-F]{3})(?![0-9a-fA-F])"#,
+      options: .regularExpression)
+    else { return nil }
+    let digits = value[match].dropFirst()
+    return "#" + (digits.count == 3 ? digits.map { "\($0)\($0)" }.joined() : String(digits))
+  }
+
+  /// A small copy of a picture avatar; drawn avatars show as their color on the watch.
+  private func watchAvatar(_ value: String) -> Data? {
+    guard value.hasPrefix("data:image/"), let comma = value.firstIndex(of: ","),
+      let data = Data(base64Encoded: String(value[value.index(after: comma)...])),
+      let source = CGImageSourceCreateWithData(data as CFData, nil),
+      // Decodes straight to the small size, whatever the picture's own dimensions.
+      let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+        kCGImageSourceCreateThumbnailFromImageAlways: true,
+        kCGImageSourceCreateThumbnailWithTransform: true,
+        kCGImageSourceThumbnailMaxPixelSize: 64,
+      ] as CFDictionary)
+    else { return nil }
+    return UIImage(cgImage: thumbnail).jpegData(compressionQuality: 0.7)
   }
 
   private func canAnswer(_ prompt: WatchPrompt, _ answer: String) -> Bool {
@@ -249,6 +368,8 @@ private struct WatchSpace: Decodable {
   struct Chat: Decodable {
     let id: String
     let name: String
+    let color: String?
+    let preview: String?
     let updatedAt: String
     let archivedAt: String?
   }
