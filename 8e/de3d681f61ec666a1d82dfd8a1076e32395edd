@@ -1,0 +1,21 @@
+packages/adapters/src/runs/assembly/run-instructions.prompt.ts
+  s_eedfbbe1d6080d::t_1edcd984ce1d6f 400-403,405
+packages/adapters/src/runs/executor/executor.test.ts
+  s_eedfbbe1d6080d::t_88350fd62ad5ce 41,1539-1544
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "8ede3d681f61ec666a1d82dfd8a1076e32395edd",
+  "prompts": {},
+  "sessions": {
+    "s_eedfbbe1d6080d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8e74b8a1-3639-483c-8305-5d2de0130687",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Timothy Hoover <timmchoover@gmail.com>"
+    }
+  }
+}
