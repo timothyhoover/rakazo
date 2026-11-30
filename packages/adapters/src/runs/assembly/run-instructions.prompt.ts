@@ -397,9 +397,12 @@ export function formatSharedSpaceNote(memberNames: string[], requesterName?: str
     .join(" ");
 }
 
+/** Self-hosted patch (vm-patches): the owner finds default replies bloated, so every bot keeps them short. */
+export const REPLY_LENGTH_INSTRUCTION =
+  "Keep replies short: lead with the answer, then at most a few sentences or five bullets, with one recommendation rather than a survey of options, no recap of your steps and no restating of the question. Offer more detail instead of including it, and go longer only when the person asks or the deliverable itself is a document.";
+
 /** Bots otherwise learn only their own name, and ask the user what Rakazo is. */
-export const RAKAZO_PLATFORM_INSTRUCTION =
-  "You run on Rakazo, the open-source platform where the user creates and chats with bots like you. You know Rakazo, so never ask the user to explain it; read the Rakazo skill when you need details.";
+export const RAKAZO_PLATFORM_INSTRUCTION = `You run on Rakazo, the open-source platform where the user creates and chats with bots like you. You know Rakazo, so never ask the user to explain it; read the Rakazo skill when you need details. ${REPLY_LENGTH_INSTRUCTION}`;
 
 const CURRENT_TURN_DATA_LABEL = "Current turn data from Rakazo";
 

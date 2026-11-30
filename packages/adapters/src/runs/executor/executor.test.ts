@@ -38,6 +38,7 @@ import {
   dockerComputerToolInstruction,
   persistentComputerInstruction,
   RAKAZO_PLATFORM_INSTRUCTION,
+  REPLY_LENGTH_INSTRUCTION,
   threadContextForRun,
   userTurnInstructions,
   VOICE_CALL_INSTRUCTION,
@@ -1534,6 +1535,12 @@ describe("userTurnInstructions", () => {
     workspaceInstruction: "This entire computer workspace is your private home.",
     replyGuidance,
   };
+
+  it("tells every bot to keep replies short (self-hosted patch)", () => {
+    const [first] = userTurnInstructions({ ...base, hasHistoricalContext: false, groupContext: undefined, messagingContext: undefined, redactedMemoryContext: undefined, redactedScratchpadContext: undefined, agentEnvironmentInstruction: undefined, botDirectory: undefined, pluginLine: undefined, agentSkillsLine: undefined, taughtSkillsLine: undefined });
+    expect(first).toContain(REPLY_LENGTH_INSTRUCTION);
+    expect(REPLY_LENGTH_INSTRUCTION).toMatch(/^Keep replies short: lead with the answer/);
+  });
 
   it("places stable guidance before volatile context when every optional context is present", () => {
     const instructions = userTurnInstructions({
