@@ -1,6 +1,11 @@
 import type { IntegrationCatalogResult, IntegrationCatalogSurface } from "@rakazo/contracts";
 import { describe, expect, it } from "vitest";
-import { signInMcpServers } from "./integration-catalog.js";
+import {
+  browseMcpPresets,
+  mcpSourcePresetsFor,
+  presetsOutsideCatalog,
+  signInMcpServers,
+} from "./integration-catalog.js";
 
 function result(
   name: string,
@@ -74,5 +79,53 @@ describe("signInMcpServers", () => {
     expect(
       signInMcpServers([result("Tracker", [surface]), result("Tracker app", [surface])]),
     ).toEqual([{ name: "Tracker", endpoint: "https://mcp.tracker.example/mcp" }]);
+  });
+});
+
+describe("mcpSourcePresetsFor", () => {
+  const ids = (webOrigin: string) => mcpSourcePresetsFor(webOrigin).map(({ id }) => id);
+
+  it("offers a service that limits sign-in origins only where it signs in", () => {
+    expect(ids("https://app.rakazo.com")).toContain("postiz");
+    expect(ids("http://127.0.0.1:5173")).toContain("postiz");
+    expect(ids("https://rakazo.self-hosted.example")).not.toContain("postiz");
+    expect(ids("https://rakazo.self-hosted.example")).toContain("linear");
+  });
+
+  it("leaves out an aggregator the deployment already runs as its integration provider", () => {
+    expect(ids("https://rakazo.self-hosted.example")).toContain("composio");
+    expect(
+      mcpSourcePresetsFor("https://rakazo.self-hosted.example", ["composio"]).map(({ id }) => id),
+    ).not.toContain("composio");
+  });
+});
+
+describe("presetsOutsideCatalog", () => {
+  it("drops presets the connected-app catalog offers under another spelling", () => {
+    const presets = [
+      { id: "google-calendar", name: "Google Calendar" },
+      { id: "monday", name: "monday.com" },
+      { id: "deepwiki", name: "DeepWiki" },
+    ];
+    const catalog = [
+      { slug: "googlecalendar", name: "Calendar" },
+      { slug: "monday", name: "Monday" },
+      // An account label someone typed never hides a different app.
+      { slug: "acme", name: "DeepWiki" },
+    ];
+    expect(presetsOutsideCatalog(presets, catalog).map(({ id }) => id)).toEqual(["deepwiki"]);
+  });
+});
+
+describe("browseMcpPresets", () => {
+  const presets = [
+    { id: "a", name: "Tracker", featured: true },
+    { id: "b", name: "Scheduler" },
+  ];
+
+  it("shows featured presets while browsing and any match while searching", () => {
+    expect(browseMcpPresets(presets, " ").map(({ id }) => id)).toEqual(["a"]);
+    expect(browseMcpPresets(presets, "sched").map(({ id }) => id)).toEqual(["b"]);
+    expect(browseMcpPresets(presets, "", { catalogEmpty: true })).toHaveLength(2);
   });
 });

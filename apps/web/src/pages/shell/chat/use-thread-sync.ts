@@ -14,12 +14,14 @@ import {
   isRunWorking,
   isThreadSnapshotEvent,
   messageUnreadFor,
+  needsThreadSnapshotAfterEvent,
   reconcileRefreshedThread,
   reduceThreadSnapshot,
   rememberTerminalRun,
   runThreadSubscription,
 } from "@rakazo/core";
 import { fetchFresh } from "@rakazo/core/query";
+import { bestEffort } from "@rakazo/logging/best-effort";
 import type { RefObject } from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
@@ -393,6 +395,8 @@ export function useThreadSync({
         (seed?.thread?.botId === active.id ? seed.thread : undefined));
     if (
       cachedThread &&
+      // A bot switched between shared and private chats opens the viewer's other chat.
+      cachedThread.threadId === active.threadId &&
       snapshotRef.current?.botId !== active.id &&
       (active.threadStatus === undefined ||
         activeThreadRuns(cachedThread).some((run) => isRunWorking(run.status)) ===
@@ -427,7 +431,13 @@ export function useThreadSync({
         rememberTerminalRun(terminalRunReceipts.current, event);
       },
       applyEvent: (event) =>
-        applyThreadEvent(event, commitSnapshot, commitComputer, snapshotRef, computerRef),
+        applyThreadEvent(
+          event,
+          (next) => commitSnapshot(next, event.type === "thread.progress"),
+          commitComputer,
+          snapshotRef,
+          computerRef,
+        ),
       onEvent: (event, initial) => {
         const currentBot = botsRef.current.find((bot) => bot.id === active.id);
         notifyBrowserForEvent(
@@ -461,13 +471,16 @@ export function useThreadSync({
           }
           if (messageUnreadFor(event.payload, meId)) markBotReadIfVisible(active.id);
         }
-        if (
-          isRunTerminalEvent(event) ||
-          event.type === "run.waiting_input" ||
-          event.type === "skill.teaching.stopped"
-        ) {
+        if (needsThreadSnapshotAfterEvent(event) || event.type === "skill.teaching.stopped") {
           // waiting_input: reconcile ask cards if a stale post-send refresh raced SSE.
-          void snapshotRefresh.invalidate().catch(() => undefined);
+          void bestEffort("refresh thread snapshot", snapshotRefresh.invalidate());
+        } else if (
+          event.type === "computer.status" &&
+          event.payload.status === "running" &&
+          event.botId === active.id &&
+          computerRef.current?.botId !== active.id
+        ) {
+          void bestEffort("read started computer status", snapshotRefresh.invalidate());
         } else if (isComputerStatusEvent(event)) {
           // This tab's own take or release already reads the new screen.
           const own = readControlEventScreen(active.id, event);
@@ -492,7 +505,7 @@ export function useThreadSync({
       const left = snapshotRef.current;
       if (left?.botId === active.id && !left.groupId) queryClient.setQueryData(threadKey, left);
     };
-  }, [active?.id, markBotReadIfVisible, notifyBrowserForEvent, meId]);
+  }, [active?.id, active?.threadId, markBotReadIfVisible, notifyBrowserForEvent, meId]);
 
   useEffect(() => {
     if (!groupId || !activeGroup) return;
@@ -526,7 +539,7 @@ export function useThreadSync({
       applyEvent: (event) =>
         applyThreadEvent(
           event,
-          commitSnapshot,
+          (next) => commitSnapshot(next, event.type === "thread.progress"),
           (next) => {
             if (isComputerStatusEvent(event) && event.botId !== computerBotIdRef.current) return;
             commitComputer(next);
@@ -563,9 +576,9 @@ export function useThreadSync({
         ) {
           void sidebarRefresh.invalidate().catch(() => undefined);
         }
-        if (isRunTerminalEvent(event) || event.type === "run.waiting_input") {
+        if (needsThreadSnapshotAfterEvent(event)) {
           // waiting_input: reconcile ask cards if a stale post-send refresh raced SSE.
-          void snapshotRefresh.invalidate().catch(() => undefined);
+          void bestEffort("refresh group snapshot", snapshotRefresh.invalidate());
         }
         // The initiating tab already reads the screen; request answers do not change it.
         const computerBotId = computerBotIdRef.current;

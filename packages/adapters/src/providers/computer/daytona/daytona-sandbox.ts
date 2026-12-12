@@ -16,7 +16,7 @@ import type {
   WorkspaceExportLimits,
 } from "@rakazo/adapter-kit";
 import { SandboxFileTooLargeError } from "@rakazo/adapter-kit";
-import { abortableDelay } from "@rakazo/core";
+import { abortableDelay, withAbort } from "@rakazo/core";
 import { boundedSandboxCommandTimeoutMs } from "@rakazo/core/node/sandbox-command";
 import { getLogger } from "@rakazo/logging";
 import {
@@ -46,6 +46,7 @@ import {
   shellQuote,
   workspaceCwd,
   workspacePath,
+  workspaceRelativePath,
 } from "../../../computers/screens/computer-support.js";
 import {
   LinuxDesktop,
@@ -53,7 +54,6 @@ import {
   onBotScreen,
   PREPARE_LINUX_DESKTOP,
 } from "../../../computers/screens/linux-desktop.js";
-import { withAbort } from "../../../web/web-ssrf.js";
 import { daytonaRateLimitError } from "./daytona-rate-limit.js";
 import { isDaytonaExecutable, walkDaytonaWorkspace } from "./daytona-workspace.js";
 
@@ -331,7 +331,9 @@ export class DaytonaSandboxProvider extends LinuxDesktopSandbox implements Sandb
     try {
       const result = await sandbox.process.executeCommand(
         sandboxCommandArgv(request).map(shellQuote).join(" "),
-        workspaceCwd(root, request.cwd, ["/home/user", "/home/daytona"]),
+        request.outsideWorkspace
+          ? "/tmp"
+          : workspaceCwd(root, request.cwd, ["/home/user", "/home/daytona"]),
         request.env,
         Math.max(1, Math.ceil(timeoutMs / 1_000)),
       );
@@ -364,9 +366,10 @@ export class DaytonaSandboxProvider extends LinuxDesktopSandbox implements Sandb
     _context: AdapterContext,
   ): Promise<ComputerFileEntry[]> {
     const sandbox = await this.box(computer);
-    const relative = normalizeWorkspacePath(directory);
+    const root = await this.workspaceRoot(sandbox);
+    const relative = workspaceRelativePath(root, directory);
     const entries = await sandbox.fs
-      .listFiles(workspacePath(await this.workspaceRoot(sandbox), relative))
+      .listFiles(workspacePath(root, relative))
       .catch(async (error: unknown) => {
         throw (await daytonaRateLimitError(error)) ?? error;
       });

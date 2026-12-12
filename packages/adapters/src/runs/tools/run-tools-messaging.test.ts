@@ -54,6 +54,8 @@ vi.mock("@rakazo/db", async (importOriginal) => ({
   findTrustedMessagingChannelForBot: mocks.findTrustedMessagingChannelForBot,
 }));
 vi.mock("./run-tools-files.js", () => ({
+  FILE_NOT_READABLE: "file not found or unreadable",
+  FILE_TOO_LARGE: "file is too large to attach",
   readWorkspaceFile: mocks.readWorkspaceFile,
   saveWorkspaceFile: mocks.saveWorkspaceFile,
 }));
@@ -141,6 +143,7 @@ describe("sending files to another bot", () => {
       expect.objectContaining({
         message: "deploy this\n\nFiles on our shared computer:\n- bots/bot-coder/site",
         files: [],
+        hasSharedFiles: true,
       }),
     );
   });
@@ -306,6 +309,34 @@ describe("sending files to another bot", () => {
     expect(mocks.messageBot).not.toHaveBeenCalled();
   });
 
+  it("refuses file sharing without touching the computer when no computer is configured", async () => {
+    const shared = context("computer-team");
+    shared.ctx.computer.available = false;
+    await expect(
+      messagingTools.message_bot!(shared.ctx, callWith("message_bot", { files: ["site"] })),
+    ).resolves.toEqual({ error: "no computer is configured for this bot. Nothing was sent." });
+    expect(shared.ctx.computer.get).not.toHaveBeenCalled();
+
+    const separate = context("computer-servo");
+    separate.ctx.computer.available = false;
+    for (const tool of ["message_bot", "handoff_to_bot"] as const) {
+      await expect(
+        messagingTools[tool]!(separate.ctx, callWith(tool, { files: ["site.zip"] })),
+      ).resolves.toEqual({ error: "no computer is configured for this bot. Nothing was sent." });
+    }
+    await expect(
+      messagingTools.post_to_group!(
+        separate.ctx,
+        callWith("post_to_group", { group_name: "Launch", files: ["site.zip"] }),
+      ),
+    ).resolves.toEqual({ error: "no computer is configured for this bot. Nothing was sent." });
+    expect(separate.ctx.computer.get).not.toHaveBeenCalled();
+    expect(mocks.readWorkspaceFile).not.toHaveBeenCalled();
+    expect(mocks.messageBot).not.toHaveBeenCalled();
+    expect(mocks.handoffToGroupBot).not.toHaveBeenCalled();
+    expect(mocks.postToGroup).not.toHaveBeenCalled();
+  });
+
   it("refuses a blank message even when shared paths would fill it", async () => {
     const { ctx, listFiles } = context("computer-team");
     for (const tool of ["message_bot", "handoff_to_bot"] as const) {
@@ -373,6 +404,9 @@ describe("message_group_chat", () => {
     const ctx = {
       deps: {
         prisma: {
+          bot: {
+            findUnique: vi.fn(async () => ({ userId: "user-1", conversationMode: "shared" })),
+          },
           messagingIdentity: { findUnique: vi.fn(async () => ({ provider: "sendblue" })) },
           messagingChannel: {
             findUnique: vi.fn(async () => ({ threadId: "sendblue:grp-1", name: "Family" })),
@@ -486,5 +520,21 @@ describe("posting into a group from outside it", () => {
     ).resolves.toEqual({ error: "you are not a member of that group. Nothing was posted." });
     expect(mocks.readWorkspaceFile).not.toHaveBeenCalled();
     expect(mocks.postToGroup).not.toHaveBeenCalled();
+  });
+});
+
+describe("a member's private chat", () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it("sends nothing to a group, a group's bot or a connected agent", async () => {
+    const { ctx } = context("computer-team");
+    const privateCtx = { ...ctx, privateMemberUserId: "user-1" } as RunContext;
+    for (const name of ["post_to_group", "handoff_to_bot", "message_agent"] as const) {
+      const result = await messagingTools[name]!(privateCtx, callWith(name, { group_id: "g" }));
+      expect(result).toEqual({ error: expect.stringContaining("Nothing was sent.") });
+    }
+    expect(mocks.postToGroup).not.toHaveBeenCalled();
+    expect(mocks.handoffToGroupBot).not.toHaveBeenCalled();
+    expect(mocks.findPostableGroup).not.toHaveBeenCalled();
   });
 });

@@ -12,10 +12,39 @@ const base = {
 };
 
 describe("loadEnv", () => {
-  it("defaults the attachment count to four and accepts configured bounds", () => {
-    expect(loadEnv(base).maxAttachmentsPerMessage).toBe(4);
-    expect(loadEnv({ ...base, MAX_ATTACHMENTS_PER_MESSAGE: " " }).maxAttachmentsPerMessage).toBe(4);
-    for (const count of [1, 8, 100]) {
+  it("allows first-account setup when signups are disabled with 0", () => {
+    expect(
+      loadEnv({ ...base, RAKAZO_FIRST_ACCOUNT_SETUP: "true", SIGNUPS_ENABLED: "0" })
+        .firstAccountSetup,
+    ).toBe(true);
+  });
+
+  it("reads a private desktop forwarding origin independently of the API bind address", () => {
+    expect(loadEnv(base).userDeviceForwardOrigin).toBeUndefined();
+    expect(
+      loadEnv({
+        ...base,
+        API_HOST: "127.0.0.1",
+        USER_DEVICE_FORWARD_ORIGIN: " http://100.64.0.10:3100/ ",
+      }),
+    ).toMatchObject({
+      apiHost: "127.0.0.1",
+      userDeviceForwardOrigin: "http://100.64.0.10:3100",
+    });
+  });
+
+  it("rejects a desktop forwarding URL with credentials", () => {
+    expect(() =>
+      loadEnv({ ...base, USER_DEVICE_FORWARD_ORIGIN: "http://peer:secret@api.internal:3100" }),
+    ).toThrow("USER_DEVICE_FORWARD_ORIGIN");
+  });
+
+  it("defaults the attachment count to ten and accepts configured bounds", () => {
+    expect(loadEnv(base).maxAttachmentsPerMessage).toBe(10);
+    expect(loadEnv({ ...base, MAX_ATTACHMENTS_PER_MESSAGE: " " }).maxAttachmentsPerMessage).toBe(
+      10,
+    );
+    for (const count of [1, 4, 8, 100]) {
       expect(
         loadEnv({ ...base, MAX_ATTACHMENTS_PER_MESSAGE: ` ${count} ` }).maxAttachmentsPerMessage,
       ).toBe(count);
@@ -25,6 +54,74 @@ describe("loadEnv", () => {
     expect(() => loadEnv({ ...base, MAX_ATTACHMENTS_PER_MESSAGE: value })).toThrow(
       "MAX_ATTACHMENTS_PER_MESSAGE",
     );
+  });
+
+  it("defaults API key count and request rate and accepts configured positive integers", () => {
+    expect(loadEnv(base)).toMatchObject({
+      maxApiKeysPerAccount: 50,
+      apiKeyRequestsPerMinute: 60,
+    });
+    expect(
+      loadEnv({
+        ...base,
+        MAX_API_KEYS_PER_ACCOUNT: "   ",
+        API_KEY_REQUESTS_PER_MINUTE: "",
+      }),
+    ).toMatchObject({
+      maxApiKeysPerAccount: 50,
+      apiKeyRequestsPerMinute: 60,
+    });
+    for (const value of [1, 10, 240, 2_147_483_647]) {
+      expect(
+        loadEnv({
+          ...base,
+          MAX_API_KEYS_PER_ACCOUNT: ` ${value} `,
+          API_KEY_REQUESTS_PER_MINUTE: ` ${value} `,
+        }),
+      ).toMatchObject({
+        maxApiKeysPerAccount: value,
+        apiKeyRequestsPerMinute: value,
+      });
+    }
+  });
+
+  it.each(["0", "-5", "1.5", "1e2", "abc", "2147483648"])(
+    "rejects invalid API key limits %s",
+    (value) => {
+      expect(() => loadEnv({ ...base, MAX_API_KEYS_PER_ACCOUNT: value })).toThrow(
+        "MAX_API_KEYS_PER_ACCOUNT",
+      );
+      expect(() => loadEnv({ ...base, API_KEY_REQUESTS_PER_MINUTE: value })).toThrow(
+        "API_KEY_REQUESTS_PER_MINUTE",
+      );
+    },
+  );
+
+  it("reads credit codes case-insensitively, with an optional account limit", () => {
+    expect(
+      loadEnv({ ...base, CREDIT_CODES: "gift-code:10, LAUNCH2027:2.50:100" }).creditCodes,
+    ).toEqual(
+      new Map([
+        ["GIFT-CODE", { code: "GIFT-CODE", creditCents: 1000, maxClaims: null }],
+        ["LAUNCH2027", { code: "LAUNCH2027", creditCents: 250, maxClaims: 100 }],
+      ]),
+    );
+  });
+  it.each(["SHORT:10", "GIFT-CODE:0", "GIFT-CODE:10:0", "GIFT-CODE:10,gift-code:5"])(
+    "rejects credit codes %s",
+    (value) => {
+      expect(() => loadEnv({ ...base, CREDIT_CODES: value })).toThrow("CREDIT_CODES");
+    },
+  );
+
+  it("accepts an inbound email domain with an internationalized ending", () => {
+    const secret = "fake-inbound-email-secret-0000000000";
+    const source = {
+      ...base,
+      INBOUND_EMAIL_DOMAIN: "Bots.Example.XN--P1AI",
+      INBOUND_EMAIL_SECRET: secret,
+    };
+    expect(loadEnv(source).inboundEmail).toEqual({ domain: "bots.example.xn--p1ai", secret });
   });
 
   it("keeps calls off unless explicitly enabled", () => {
@@ -333,6 +430,46 @@ describe("loadEnv", () => {
     );
     expect(loadEnv({ ...base, MCP_ALLOW_PRIVATE_ENDPOINT: "1" }).mcpAllowPrivateEndpoint).toBe(
       false,
+    );
+  });
+});
+
+describe("MCP_OAUTH_DEFAULT_CLIENTS", () => {
+  const client = {
+    client_id: "fake-client",
+    client_secret: "fake-secret",
+    scope: "read",
+    servers: ["https://mcp.example.test"],
+  };
+
+  it("is off unless set", () => {
+    expect(loadEnv(base).mcpOAuthDefaultClients).toEqual({});
+    expect(loadEnv({ ...base, MCP_OAUTH_DEFAULT_CLIENTS: " " }).mcpOAuthDefaultClients).toEqual({});
+  });
+
+  it("reads a client per issuer, normalizing the issuer", () => {
+    const env = loadEnv({
+      ...base,
+      MCP_OAUTH_DEFAULT_CLIENTS: JSON.stringify({ "https://issuer.example": client }),
+    });
+
+    expect(env.mcpOAuthDefaultClients).toEqual({ "https://issuer.example/": client });
+  });
+
+  it.each([
+    ["malformed JSON", "{oops"],
+    ["an http issuer", JSON.stringify({ "http://issuer.example/": client })],
+    [
+      "a client with no servers",
+      JSON.stringify({ "https://issuer.example/": { client_id: "fake-client" } }),
+    ],
+    [
+      "a missing client_id",
+      JSON.stringify({ "https://issuer.example/": { servers: client.servers } }),
+    ],
+  ])("refuses %s at startup", (_name, value) => {
+    expect(() => loadEnv({ ...base, MCP_OAUTH_DEFAULT_CLIENTS: value })).toThrow(
+      /^MCP_OAUTH_DEFAULT_CLIENTS /,
     );
   });
 });

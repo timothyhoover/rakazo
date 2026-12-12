@@ -1,23 +1,33 @@
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useLinkPrompt } from "@rakazo/chat-ui/web";
 import type { MessageBlock } from "@rakazo/contracts";
-import { appConnectedInput, appConnectLabel, waitForSignIn } from "@rakazo/core";
-import { Button, Dialog, DialogClose, DialogContent, DialogTitle } from "@rakazo/ui-web";
+import {
+  appConnectedInput,
+  appConnectRequest,
+  appConnectState,
+  mcpPresetForBlock,
+  mcpPresetInstallInput,
+  presetAuth,
+  waitForSignIn,
+} from "@rakazo/core";
+import { Button, Dialog, DialogClose, DialogContent, DialogTitle, Input } from "@rakazo/ui-web";
+import { useQuery } from "@tanstack/react-query";
 import { X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { BuiCard, SuccessPop } from "../../../components/ai/primitives";
 import { ErrorNotice } from "../../../components/ErrorNotice";
 import { OptionRow } from "../../../components/messages/OptionRow";
-import { connectMcpOauth } from "../../../lib/integrations/mcp-connect";
+import { connectMcpEndpoint, connectMcpOauth } from "../../../lib/integrations/mcp-connect";
 import type { ArtifactTarget } from "../../../lib/pages/artifact-open";
 import { chartViewport } from "../../../lib/pages/chart-viewport";
 import { useArtifactImage } from "../../../lib/pages/use-artifact-image";
 import { importChunk } from "../../../lib/platform/preload-recovery";
-import { useSave } from "../../../lib/query/query";
-import { rpc } from "../../../lib/query/rpc";
+import { queryClient, useSave, useSpaceQueries } from "../../../lib/query/query";
+import { useBoundSpaceId, useSpaceRpc } from "../../../lib/query/space-rpc";
 import type { ErrorDetails } from "../../../lib/query/user-error";
 import { errorDetails, errorText } from "../../../lib/query/user-error";
 import { useEventListener } from "../../../lib/use-event-listener";
+import { useNearViewport } from "../../../lib/use-near-viewport";
 import { galleryImageKey, ImageLightbox, useOpenImage } from "./image-gallery";
 
 export function ChoiceCard({
@@ -149,25 +159,69 @@ export function AppConnectCard({
   const { t } = useLingui();
   const [busy, setBusy] = useState(false);
   const [localStatus, setLocalStatus] = useState<"pending" | "connected">(block.status);
+  const [token, setToken] = useState("");
   const [error, setError] = useState<string | null>(null);
   const connectionAttempt = useRef<AbortController | null>(null);
   const readOnReturn = useRef<(() => void) | null>(null);
-  const status = block.status === "connected" ? "connected" : localStatus;
+  const rpc = useSpaceRpc();
+  const spaceId = useBoundSpaceId();
+  const queries = useSpaceQueries();
+  const preset = mcpPresetForBlock(block);
+  const presetAuthMode = preset ? presetAuth(preset) : null;
+  const needsToken = presetAuthMode === "bearer";
+  const connections = useQuery(
+    queries.connections.list.queryOptions({ enabled: Boolean(block.organizationConnectionId) }),
+    queryClient,
+  ).data;
+  const { canAuthorize, status } = appConnectState(block, connections, localStatus);
   useEffect(() => () => connectionAttempt.current?.abort(), []);
   useEventListener(window, "focus", () => readOnReturn.current?.());
 
+  async function finishConnect() {
+    setLocalStatus("connected");
+    setToken("");
+    await rpc.onboarding
+      .appConnected(appConnectedInput(botId, threadId, block, messageId))
+      .catch(() => undefined);
+  }
+
   async function authorize() {
+    if (!canAuthorize) return;
+    if (preset && needsToken && !token.trim()) return;
     connectionAttempt.current?.abort();
     const controller = new AbortController();
     connectionAttempt.current = controller;
     setBusy(true);
     setError(null);
     try {
-      const started = await rpc.connections.begin({
-        connectorId: block.connectorId,
-        provider: block.provider,
-        displayName: appConnectLabel(block),
-      });
+      if (preset) {
+        if (presetAuthMode === "oauth") {
+          const result = await connectMcpEndpoint({
+            name: preset.name,
+            endpoint: preset.url,
+            botId,
+            spaceId,
+          });
+          if (controller.signal.aborted) return;
+          if (result === "connected" || result === "already_connected") {
+            await finishConnect();
+          } else if (result === "authorization_not_requested") {
+            setError(t`This server did not request browser authorization.`);
+          }
+          return;
+        }
+        await rpc.capabilities.install(
+          mcpPresetInstallInput(preset, needsToken ? token : undefined),
+        );
+        if (controller.signal.aborted) return;
+        await finishConnect();
+        return;
+      }
+      const request = appConnectRequest(block);
+      const started =
+        request.procedure === "connections/reconnectOrganization"
+          ? await rpc.connections.reconnectOrganization(request.input)
+          : await rpc.connections.begin(request.input);
       if (started.authorizationUrl) {
         window.open(started.authorizationUrl, "rakazo-app-connect", "popup,width=560,height=720");
       }
@@ -186,10 +240,7 @@ export function AppConnectCard({
         },
       );
       if (result.status === "connected") {
-        setLocalStatus("connected");
-        await rpc.onboarding
-          .appConnected(appConnectedInput(botId, threadId, block, messageId))
-          .catch(() => undefined);
+        await finishConnect();
       }
     } catch (error) {
       if (!controller.signal.aborted) {
@@ -223,17 +274,57 @@ export function AppConnectCard({
         <span className="min-w-0 flex-1">
           <span className="block text-body-lg font-medium text-foreground">{block.name}</span>
           <span className="block truncate text-body-sm text-muted-foreground">
-            {block.description}
+            {block.organizationConnectionId ? <Trans>Organization</Trans> : block.description}
           </span>
         </span>
         {status === "connected" ? (
           <SuccessPop label={t`Connected`} />
-        ) : (
+        ) : needsToken ? null : canAuthorize ? (
           <Button disabled={busy} onClick={() => void authorize()}>
-            {busy ? t`Waiting…` : t`Connect`}
+            {busy ? t`Waiting…` : block.organizationConnectionId ? t`Reconnect` : t`Connect`}
           </Button>
+        ) : (
+          <span className="text-body-sm text-muted-foreground">
+            <Trans>Needs sign-in</Trans>
+          </span>
         )}
       </div>
+      {status !== "connected" && needsToken && canAuthorize ? (
+        <form
+          className="mt-3 space-y-2.5"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void authorize();
+          }}
+        >
+          <Input
+            type="password"
+            autoComplete="new-password"
+            aria-label={preset?.credentialHelpUrl ? t`Personal access token` : t`Bearer token`}
+            placeholder={preset?.credentialHelpUrl ? t`Personal access token` : t`Bearer token`}
+            value={token}
+            onChange={(event) => setToken(event.target.value)}
+            disabled={busy}
+          />
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            {preset?.credentialHelpUrl ? (
+              <a
+                href={preset.credentialHelpUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="text-body-sm text-muted-foreground underline underline-offset-2 hover:text-foreground"
+              >
+                <Trans>Create a personal access token</Trans>
+              </a>
+            ) : (
+              <span />
+            )}
+            <Button type="submit" disabled={busy || !token.trim()}>
+              {busy ? t`Connecting…` : t`Connect`}
+            </Button>
+          </div>
+        </form>
+      ) : null}
       {error ? <p className="mt-2 text-label text-destructive">{error}</p> : null}
     </BuiCard>
   );
@@ -263,23 +354,11 @@ function ChartCanvas({
     // Plot loads lazily so threads without charts never pay for the library.
     void (async () => {
       try {
-        const { buildPlotParts } = await importChunk(() => import("@rakazo/core/plot"));
+        const { buildPlotParts, interactivePlotSpec } = await importChunk(
+          () => import("@rakazo/core/plot"),
+        );
         if (cancelled || !ref.current) return;
-        // Hover inspection by default: give the first mark a tooltip unless
-        // the spec already asks for one somewhere.
-        const marks = Array.isArray((spec as { marks?: unknown[] }).marks)
-          ? ((spec as { marks: { options?: Record<string, unknown> }[] }).marks ?? [])
-          : [];
-        const hasTip = marks.some((mark) => mark.options && "tip" in mark.options);
-        const liveSpec = hasTip
-          ? spec
-          : {
-              ...spec,
-              marks: marks.map((mark, index) =>
-                index === 0 ? { ...mark, options: { ...(mark.options ?? {}), tip: true } } : mark,
-              ),
-            };
-        const parts = buildPlotParts(liveSpec as never, data, document, { width, height });
+        const parts = buildPlotParts(interactivePlotSpec(spec), data, document, { width, height });
         setMeta({ title: parts.title, swatches: parts.swatches });
         setError(null);
         ref.current.replaceChildren(parts.plotted);
@@ -334,13 +413,17 @@ type McpApprovalState = "pending" | "connecting" | "connected" | "dismissed";
 export function McpApprovalCard({
   botId,
   threadId,
+  messageId,
   block,
 }: {
   botId: string | undefined;
   threadId: string | undefined;
+  messageId?: string;
   block: Extract<MessageBlock, { kind: "mcp_approval" }>;
 }) {
   const { t } = useLingui();
+  const client = useSpaceRpc();
+  const spaceId = useBoundSpaceId();
   const { name, serverId, transport, endpoint, needsOAuth, status: savedStatus } = block;
   const [localStatus, setLocalStatus] = useState<McpApprovalState>("pending");
   const [error, setError] = useState<ErrorDetails | null>(null);
@@ -367,13 +450,17 @@ export function McpApprovalCard({
     setError(null);
     try {
       if (needsOAuth) {
-        const result = await connectMcpOauth(serverId);
+        const result = await connectMcpOauth(
+          serverId,
+          spaceId,
+          threadId && messageId ? { botId, threadId, messageId } : undefined,
+        );
         if (result === "cancelled") {
           setLocalStatus("pending");
           return;
         }
       }
-      await rpc.mcp.assignments.approve({ botId, serverId, threadId });
+      await client.mcp.assignments.approve({ botId, serverId, threadId, messageId });
       setLocalStatus("connected");
     } catch (err) {
       setError(errorDetails(err, t`Could not approve this server`));
@@ -389,7 +476,7 @@ export function McpApprovalCard({
     setError(null);
     try {
       if (botId) {
-        await rpc.mcp.assignments.dismiss({ botId, serverId, threadId });
+        await client.mcp.assignments.dismiss({ botId, serverId, threadId, messageId });
       }
       setLocalStatus("dismissed");
     } catch (err) {
@@ -519,35 +606,21 @@ export function ArtifactImage({
   target,
   artifactId,
   name,
+  threadId,
+  messageId,
 }: {
   target: ArtifactTarget;
   artifactId: string;
   name: string;
+  /** The chat and the message the picture is shown in, where it is part of one. */
+  threadId?: string;
+  messageId?: string;
 }) {
   const [open, setOpen] = useState(false);
-  const [visible, setVisible] = useState(false);
   const container = useRef<HTMLDivElement>(null);
+  const visible = useNearViewport(container);
   const src = useArtifactImage(target, artifactId, visible);
   const openImage = useOpenImage();
-
-  useEffect(() => {
-    const element = container.current;
-    if (!element || typeof IntersectionObserver === "undefined") {
-      setVisible(true);
-      return;
-    }
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) {
-          setVisible(true);
-          observer.disconnect();
-        }
-      },
-      { rootMargin: "320px" },
-    );
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, []);
 
   return (
     <div ref={container}>
@@ -555,7 +628,7 @@ export function ArtifactImage({
         <button
           type="button"
           onClick={() => {
-            if (openImage) openImage({ artifactId, name, target });
+            if (openImage) openImage({ artifactId, name, target, threadId, messageId });
             else setOpen(true);
           }}
           className="max-w-[240px] overflow-hidden rounded-2xl"

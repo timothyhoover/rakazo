@@ -129,6 +129,7 @@ describe("provisionMessagingIdentity create race", () => {
             { code: "P2002" },
           );
         }),
+        updateMany: vi.fn(async () => ({ count: 1 })),
       },
       user: {
         findUnique: vi.fn(async () => ({
@@ -170,6 +171,7 @@ describe("provisionMessagingIdentity create race", () => {
             { code: "P2002" },
           );
         }),
+        updateMany: vi.fn(async () => ({ count: 1 })),
       },
       user: {
         findUnique: vi.fn(async () => ({
@@ -197,6 +199,7 @@ describe("messaging link codes", () => {
     const { normalizeMessagingLinkCode } = await import("./messaging.js");
     expect(normalizeMessagingLinkCode("abcd-2345")).toBe("ABCD2345");
     expect(normalizeMessagingLinkCode("  ABCD 2345 ")).toBe("ABCD2345");
+    expect(normalizeMessagingLinkCode("/start ABCD2345")).toBe("ABCD2345");
     expect(normalizeMessagingLinkCode("hello there")).toBeNull();
     expect(normalizeMessagingLinkCode("ABCD2345 please")).toBeNull();
     expect(normalizeMessagingLinkCode("ABCD234")).toBeNull();

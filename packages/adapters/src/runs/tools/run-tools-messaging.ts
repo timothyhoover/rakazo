@@ -7,7 +7,11 @@ import {
   redactSecrets,
   resolveBotAddress,
 } from "@rakazo/core";
-import { findTrustedMessagingChannelForBot } from "@rakazo/db";
+import {
+  findTrustedMessagingChannelForBot,
+  isPrivateBot,
+  sharedBotMessagingIdentity,
+} from "@rakazo/db";
 import {
   connectAgent,
   messageConnectedAgent,
@@ -27,6 +31,7 @@ import { GROUP_CHAT_MESSAGE_MAX_LENGTH } from "../../tools/builtin-conversation.
 import type { RunContext } from "../assembly/run-context.js";
 import {
   canPostLongTaskHeadsUp,
+  canPostUnwatchedUpdate,
   canPublishDurableProgress,
   flushProgress,
   publishInterimMessage,
@@ -40,9 +45,14 @@ import {
 } from "../lifecycle/user-progress.js";
 import type { ToolCall, ToolHandlers } from "./run-tool-gate.js";
 import type { AttachmentBlock } from "./run-tools-files.js";
-import { readWorkspaceFile, saveWorkspaceFile } from "./run-tools-files.js";
+import {
+  FILE_NOT_READABLE,
+  FILE_TOO_LARGE,
+  readWorkspaceFile,
+  saveWorkspaceFile,
+} from "./run-tools-files.js";
 
-const ZIP_HELPS = new Set(["file not found or unreadable", "unsupported attachment type"]);
+const ZIP_HELPS = new Set([FILE_NOT_READABLE, FILE_TOO_LARGE, "unsupported attachment type"]);
 
 /** `recipientId` is the bot the files were prepared for; delivery must go to that same bot. */
 type SentFiles = { files: AttachmentBlock[]; sharedPaths: string[]; recipientId?: string };
@@ -68,6 +78,12 @@ async function prepareSentFiles(
       select: { id: true, name: true, thread: { select: { id: true } } },
     });
     return { error: `${unresolvedBotError(candidates, ctx.bot.id)}. Nothing was sent.` };
+  }
+  // Only a member's own private chat can message a private bot, and it has no files to send.
+  if (!recipient.groupId && isPrivateBot(target)) {
+    return {
+      error: `${target.name} keeps a private chat with each member, so only a member's own private chat can message it. Nothing was sent.`,
+    };
   }
   const { bot } = ctx;
   if (
@@ -106,6 +122,9 @@ async function savedCopies(
   paths: string[],
   owner: { botId: string; groupId?: string },
 ): Promise<{ error: string } | AttachmentBlock[]> {
+  if (ctx.computer.available === false) {
+    return { error: "no computer is configured for this bot. Nothing was sent." };
+  }
   const read: Array<{ path: string; bytes: Uint8Array }> = [];
   for (const path of paths) {
     const file = await readWorkspaceFile(ctx, call, path);
@@ -145,7 +164,13 @@ async function findRecipient(
       archivedAt: null,
       ...(recipient.groupId ? { groupMembers: { some: { groupId: recipient.groupId } } } : {}),
     },
-    select: { id: true, name: true, computerId: true, computerSwitching: true },
+    select: {
+      id: true,
+      name: true,
+      conversationMode: true,
+      computerId: true,
+      computerSwitching: true,
+    },
   });
   const target = resolveBotAddress(candidates, recipient);
   return target && target.id !== bot.id ? target : undefined;
@@ -157,6 +182,9 @@ async function sharedFiles(
   call: ToolCall,
   paths: string[],
 ): Promise<{ error: string } | SentFiles> {
+  if (ctx.computer.available === false) {
+    return { error: "no computer is configured for this bot. Nothing was sent." };
+  }
   let computer: Awaited<ReturnType<typeof ctx.computer.get>>;
   try {
     computer = await ctx.computer.get("tool", call.name);
@@ -224,6 +252,9 @@ function deliveredMessage(
   }
   return { message: `${text.trim()}${list}` };
 }
+
+const PRIVATE_CHAT_STAYS =
+  "This is a member's private chat, so nothing from it goes to a group, another bot in a group, or a connected agent. Nothing was sent.";
 
 /** Messages to the user, other bots and connected agents, and calls. */
 export const messagingTools: ToolHandlers = {
@@ -311,7 +342,8 @@ export const messagingTools: ToolHandlers = {
       !repeat &&
       ctx.replyMode === "chat" &&
       !canPublishDurableProgress(reply) &&
-      !canPostLongTaskHeadsUp(ctx)
+      !canPostLongTaskHeadsUp(ctx) &&
+      !canPostUnwatchedUpdate(ctx)
     ) {
       reply.workingNotes.length = 0;
       reply.lastDiscardedMidTurnNarration = text;
@@ -339,7 +371,7 @@ export const messagingTools: ToolHandlers = {
     const trusted = await findTrustedMessagingChannelForBot(deps.prisma, bot.id);
     const [identity, channel] = trusted
       ? await Promise.all([
-          deps.prisma.messagingIdentity.findUnique({ where: { botId: bot.id } }),
+          sharedBotMessagingIdentity(deps.prisma, bot.id),
           deps.prisma.messagingChannel.findUnique({ where: { id: trusted.id } }),
         ])
       : [null, null];
@@ -352,7 +384,12 @@ export const messagingTools: ToolHandlers = {
     // Keyed by this call's effect, so a retried or resumed call never posts twice.
     await deps.messagingDelivery.record(
       { identityId: null, threadId: channel.threadId },
-      splitOutboundBody(identity.provider, text).map((part, index) => ({
+      splitOutboundBody(
+        deps.messaging?.surface
+          ?.platforms()
+          .find((platform) => platform.provider === identity.provider)?.outbound,
+        text,
+      ).map((part, index) => ({
         idempotencyKey:
           index === 0
             ? `group-chat:${call.effectKey}`
@@ -394,6 +431,7 @@ export const messagingTools: ToolHandlers = {
         intent: args.intent as "request" | "result" | "question" | "status" | "fyi" | undefined,
         deliveryKey: effectKey,
         files: stored.files,
+        hasSharedFiles: stored.sharedPaths.length > 0,
       },
     );
     if (!sent.ok) return call.finish({ error: sent.error });
@@ -433,6 +471,7 @@ export const messagingTools: ToolHandlers = {
     return call.finish(result);
   },
   async message_agent(ctx, call) {
+    if (ctx.privateMemberUserId) return call.finish({ error: PRIVATE_CHAT_STAYS });
     const { deps, run, bot } = ctx;
     const { args, effectKey } = call;
     const result = await messageConnectedAgent(
@@ -449,6 +488,7 @@ export const messagingTools: ToolHandlers = {
     return call.finish(result);
   },
   async handoff_to_bot(ctx, call) {
+    if (ctx.privateMemberUserId) return call.finish({ error: PRIVATE_CHAT_STAYS });
     const { deps, run, thread } = ctx;
     const { args, effectKey } = call;
     const groupId = args.group_id ? String(args.group_id).trim() : thread.groupId;
@@ -478,6 +518,7 @@ export const messagingTools: ToolHandlers = {
     return call.finish(result);
   },
   async post_to_group(ctx, call) {
+    if (ctx.privateMemberUserId) return call.finish({ error: PRIVATE_CHAT_STAYS });
     const { deps, run } = ctx;
     const { args, effectKey } = call;
     const invalid = messageError(ctx, args.message);

@@ -2,13 +2,58 @@ import { useLingui } from "@lingui/react/macro";
 import type { AgentSkillCatalogEntry } from "@rakazo/contracts";
 import type { ComposerMention, SLASH_ACTIONS, SlashActionId } from "@rakazo/core";
 import { mentionChipKey, truncateSlashDescription } from "@rakazo/core";
-import { Button } from "@rakazo/ui-web";
+import { Button, Dialog, DialogContent, DialogTitle, DialogTrigger } from "@rakazo/ui-web";
 import { ArrowUp, Box, Paperclip, Settings, Square, X } from "lucide-react";
 import type { CSSProperties, ReactNode, RefObject } from "react";
 import type { PendingAttachment } from "../chat/chat-shared";
 import { MentionOptionIcon, slashActionLabel } from "./composer-mentions";
 import type { useHoldToTalk } from "./hold-to-talk";
 import { HoldToTalkControls } from "./hold-to-talk";
+
+/**
+ * Grid placement for the composer bar. Expanded, the field takes the top row; one line, it sits
+ * between attach and the actions. A narrow pane (container `composer`) can't fit the model picker
+ * beside the field, so with a picker it takes the two-row layout too.
+ */
+export function composerGrid(expanded: boolean, docked: boolean, hasModelPicker: boolean) {
+  if (expanded)
+    return {
+      bar: "grid-cols-[auto_minmax(0,1fr)_minmax(0,max-content)] gap-2 pb-[9px] pt-3",
+      secondRow: "row-start-2",
+      field: "col-span-3 row-start-1 px-1.5",
+    };
+  const padding = docked ? "gap-x-3 py-[5px] ps-2 pe-2" : "gap-x-3.5 py-[9px]";
+  const bar = `grid-cols-[auto_minmax(min(8rem,25%),1fr)_minmax(0,max-content)] ${padding}`;
+  if (!hasModelPicker) return { bar, secondRow: "", field: "col-start-2" };
+  return {
+    bar: `${bar} @max-[22rem]/composer:grid-cols-[auto_minmax(0,1fr)_minmax(0,max-content)] @max-[22rem]/composer:gap-x-2 @max-[22rem]/composer:gap-y-2 @max-[22rem]/composer:pt-3`,
+    secondRow: "@max-[22rem]/composer:row-start-2",
+    field:
+      "col-start-2 @max-[22rem]/composer:col-span-3 @max-[22rem]/composer:col-start-1 @max-[22rem]/composer:row-start-1 @max-[22rem]/composer:px-1.5",
+  };
+}
+
+function AttachmentImageThumb({ url, file }: { url: string; file: File }) {
+  const { t } = useLingui();
+  return (
+    <Dialog>
+      <DialogTrigger
+        aria-label={t`Preview ${file.name}`}
+        className="shrink-0 cursor-zoom-in rounded-md focus-visible:ring-3 focus-visible:ring-ring/50"
+      >
+        <img src={url} alt="" className="size-8 rounded-md object-cover" />
+      </DialogTrigger>
+      <DialogContent size="2xl" className="h-auto w-fit min-w-24 p-4 pt-14">
+        <DialogTitle className="sr-only">{file.name}</DialogTitle>
+        <img
+          src={url}
+          alt={file.name}
+          className="max-h-[calc(100dvh-6rem)] max-w-full self-center rounded-md object-contain"
+        />
+      </DialogContent>
+    </Dialog>
+  );
+}
 
 /** The files waiting to go with the next message, each with its remove button. */
 export function PendingAttachmentChips({
@@ -28,11 +73,7 @@ export function PendingAttachmentChips({
           className="flex items-center gap-2 rounded-full border border-border bg-muted px-3 py-1.5 text-body-sm text-foreground/75"
         >
           {attachment.previewUrl ? (
-            <img
-              src={attachment.previewUrl}
-              alt={attachment.file.name}
-              className="h-8 w-8 rounded object-cover"
-            />
+            <AttachmentImageThumb url={attachment.previewUrl} file={attachment.file} />
           ) : (
             <Paperclip size={14} strokeWidth={1.8} />
           )}
@@ -68,9 +109,14 @@ export function MentionPicker({
   onHighlight: (mention: ComposerMention) => void;
 }) {
   const { t } = useLingui();
-  // Options sharing a name (a bot and a group, say) are told apart by their visible subtitle.
+  // Options sharing a name are told apart by their kind and visible subtitle. Bot and group
+  // subtitles already name their kind; routine and connector subtitles do not.
   const nameCounts = new Map<string, number>();
   for (const { name } of options) nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
+  const kindLabels: Partial<Record<ComposerMention["kind"], string>> = {
+    routine: t`Routine`,
+    connector: t`Connector`,
+  };
   return (
     <div
       id={listboxId}
@@ -82,8 +128,10 @@ export function MentionPicker({
       {options.map((mention, index) => {
         const optionId = `${listboxId}-option-${index}`;
         const highlighted = index === activeIndex;
-        const labelWithSubtitle =
-          Boolean(mention.subtitle) && (nameCounts.get(mention.name) ?? 0) > 1;
+        const details =
+          (nameCounts.get(mention.name) ?? 0) > 1
+            ? [kindLabels[mention.kind], mention.subtitle].filter(Boolean).join(", ")
+            : "";
         return (
           <button
             id={optionId}
@@ -91,9 +139,7 @@ export function MentionPicker({
             type="button"
             role="option"
             aria-selected={highlighted}
-            aria-label={
-              labelWithSubtitle ? t`@${mention.name}, ${mention.subtitle}` : t`@${mention.name}`
-            }
+            aria-label={details ? t`@${mention.name}, ${details}` : t`@${mention.name}`}
             onMouseDown={(event) => event.preventDefault()}
             onClick={() => onPick(mention)}
             // Opening the list under a stationary pointer must not steal the keyboard highlight.
@@ -203,7 +249,7 @@ export function SlashPicker({
 /** Hold-to-talk, Send, and while a reply runs, Stop. */
 export function ComposerActions({
   actionsRef,
-  expanded,
+  secondRow,
   talk,
   running,
   showTalk,
@@ -216,7 +262,8 @@ export function ComposerActions({
   onStop,
 }: {
   actionsRef: RefObject<HTMLDivElement | null>;
-  expanded: boolean;
+  /** `composerGrid(...).secondRow`. */
+  secondRow: string;
   talk: ReturnType<typeof useHoldToTalk>;
   running: boolean;
   /** Hold-to-talk shows beside Send while the draft is empty. */
@@ -243,9 +290,7 @@ export function ComposerActions({
   return (
     <div
       ref={actionsRef}
-      className={`col-start-3 flex shrink-0 items-center gap-2 justify-self-end ${
-        expanded ? "row-start-2" : ""
-      }`}
+      className={`col-start-3 flex min-w-0 max-w-full items-center gap-2 justify-self-end ${secondRow}`}
     >
       {talk.recording?.locked ? null : modelPicker}
       {talk.recording?.locked ? (
