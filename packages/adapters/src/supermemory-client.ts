@@ -3,6 +3,9 @@ const SUPERMEMORY_TIMEOUT_MS = 15_000;
 /** How many recalled memories a search asks for, and the most that are ever injected into a run. */
 export const MAX_RECALLED_MEMORIES = 5;
 
+/** v4 default similarity cutoff. v5 defaults to 0.3, so recall sets this explicitly. */
+const MIN_RECALL_SIMILARITY = 0.6;
+
 /** Supermemory rejects memory content longer than this. */
 export const MAX_MEMORY_CONTENT_CHARS = 10_000;
 
@@ -22,6 +25,10 @@ export type SupermemoryProbeResponse = { ok: true } | { ok: false; error: string
 export interface SupermemoryConnectionConfig {
   baseUrl: string;
   apiKey: string;
+}
+
+function namespacePath(containerTag: string, suffix = ""): string {
+  return `/ns/${encodeURIComponent(containerTag)}${suffix}`;
 }
 
 function requestSignal(signal?: AbortSignal): AbortSignal {
@@ -52,7 +59,7 @@ function parseSearchResults(data: unknown): SupermemoryResult[] {
       memory?: unknown;
       chunk?: unknown;
       similarity?: unknown;
-      updatedAt?: unknown;
+      system?: { updatedAt?: unknown } | null;
     };
     const text =
       typeof row.memory === "string" ? row.memory : typeof row.chunk === "string" ? row.chunk : "";
@@ -61,7 +68,7 @@ function parseSearchResults(data: unknown): SupermemoryResult[] {
     parsed.push({
       memory,
       similarity: typeof row.similarity === "number" ? row.similarity : 0,
-      ...(typeof row.updatedAt === "string" ? { updatedAt: row.updatedAt } : {}),
+      ...(typeof row.system?.updatedAt === "string" ? { updatedAt: row.system.updatedAt } : {}),
     });
   }
   return parsed;
@@ -75,13 +82,13 @@ export async function searchSupermemory(
   signal?: AbortSignal,
 ): Promise<SupermemorySearchResponse> {
   try {
-    const response = await fetch(`${config.baseUrl}/v4/search`, {
+    const response = await fetch(`${config.baseUrl}${namespacePath(containerTag, "/search")}`, {
       method: "POST",
       headers: authHeaders(config),
       body: JSON.stringify({
-        q: query,
-        containerTag,
+        query,
         searchMode: "memories",
+        threshold: MIN_RECALL_SIMILARITY,
         limit: boundedRecallLimit(limit),
       }),
       redirect: "error",
@@ -143,15 +150,12 @@ export async function deleteSupermemoryContainer(
   signal?: AbortSignal,
 ): Promise<SupermemorySaveResponse> {
   try {
-    const response = await fetch(
-      `${config.baseUrl}/v3/container-tags/${encodeURIComponent(containerTag)}`,
-      {
-        method: "DELETE",
-        headers: { Authorization: `Bearer ${config.apiKey}` },
-        redirect: "error",
-        signal: requestSignal(signal),
-      },
-    );
+    const response = await fetch(`${config.baseUrl}${namespacePath(containerTag)}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${config.apiKey}` },
+      redirect: "error",
+      signal: requestSignal(signal),
+    });
     if (!response.ok) {
       return { ok: false, error: `Supermemory container delete failed: ${response.status}` };
     }
@@ -172,10 +176,10 @@ export async function saveSupermemoryMemory(
     return { ok: false, error: "Supermemory save skipped: memory content is empty." };
   }
   try {
-    const response = await fetch(`${config.baseUrl}/v4/memories`, {
+    const response = await fetch(`${config.baseUrl}${namespacePath(containerTag, "/document")}`, {
       method: "POST",
       headers: authHeaders(config),
-      body: JSON.stringify({ containerTag, memories: [{ content: memory, isStatic: false }] }),
+      body: JSON.stringify({ content: memory, dreaming: "instant" }),
       redirect: "error",
       signal: requestSignal(signal),
     });
@@ -218,7 +222,7 @@ export async function probeSupermemory(
   config: SupermemoryConnectionConfig,
 ): Promise<SupermemoryProbeResponse> {
   try {
-    const response = await fetch(`${config.baseUrl}/v3/container-tags/list`, {
+    const response = await fetch(`${config.baseUrl}/namespaces?limit=1`, {
       method: "GET",
       headers: authHeaders(config),
       redirect: "error",
