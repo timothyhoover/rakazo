@@ -13,11 +13,17 @@ import {
 const config = { baseUrl: "http://localhost:6767", apiKey: "sm_test_key" };
 
 describe("searchSupermemory", () => {
-  it("posts the query and container tag, returning search results on success", async () => {
+  it("posts the query to the namespace, returning search results on success", async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(
         JSON.stringify({
-          results: [{ memory: "User prefers British English", similarity: 0.9 }],
+          results: [
+            {
+              memory: "User prefers British English",
+              similarity: 0.9,
+              system: { updatedAt: "2026-11-01T00:00:00.000Z" },
+            },
+          ],
         }),
         { status: 200 },
       ),
@@ -28,16 +34,22 @@ describe("searchSupermemory", () => {
 
     expect(result).toEqual({
       ok: true,
-      results: [{ memory: "User prefers British English", similarity: 0.9 }],
+      results: [
+        {
+          memory: "User prefers British English",
+          similarity: 0.9,
+          updatedAt: "2026-11-01T00:00:00.000Z",
+        },
+      ],
     });
     const [url, init] = fetchMock.mock.calls[0]!;
-    expect(url).toBe("http://localhost:6767/v4/search");
+    expect(url).toBe("http://localhost:6767/ns/rakazo%3Abot-123/search");
     expect(init.headers.Authorization).toBe("Bearer sm_test_key");
     expect(init.redirect).toBe("error");
     expect(JSON.parse(init.body)).toStrictEqual({
-      q: "spelling preference",
-      containerTag: "rakazo:bot-123",
+      query: "spelling preference",
       searchMode: "memories",
+      threshold: 0.6,
       limit: MAX_RECALLED_MEMORIES,
     });
     vi.unstubAllGlobals();
@@ -146,11 +158,11 @@ describe("saveSupermemoryMemory", () => {
 
     expect(result).toEqual({ ok: true });
     const [url, init] = fetchMock.mock.calls[0]!;
-    expect(url).toBe("http://localhost:6767/v4/memories");
+    expect(url).toBe("http://localhost:6767/ns/rakazo%3Abot-123/document");
     expect(init.redirect).toBe("error");
-    expect(JSON.parse(init.body)).toEqual({
-      containerTag: "rakazo:bot-123",
-      memories: [{ content: "User prefers British English", isStatic: false }],
+    expect(JSON.parse(init.body)).toStrictEqual({
+      content: "User prefers British English",
+      dreaming: "instant",
     });
     vi.unstubAllGlobals();
   });
@@ -166,7 +178,7 @@ describe("saveSupermemoryMemory", () => {
     );
 
     const body = JSON.parse(fetchMock.mock.calls[0]![1].body);
-    expect(body.memories[0].content).toHaveLength(MAX_MEMORY_CONTENT_CHARS);
+    expect(body.content).toHaveLength(MAX_MEMORY_CONTENT_CHARS);
     vi.unstubAllGlobals();
   });
 
@@ -192,7 +204,7 @@ describe("saveSupermemoryMemoryToContainers", () => {
 });
 
 describe("deleteSupermemoryContainer", () => {
-  it("deletes the container tag on success", async () => {
+  it("deletes the namespace on success", async () => {
     const fetchMock = vi.fn().mockResolvedValue(new Response("", { status: 200 }));
     vi.stubGlobal("fetch", fetchMock);
 
@@ -200,7 +212,7 @@ describe("deleteSupermemoryContainer", () => {
 
     expect(result).toEqual({ ok: true });
     const [url, init] = fetchMock.mock.calls[0]!;
-    expect(url).toBe("http://localhost:6767/v3/container-tags/rakazo%3Abot-123");
+    expect(url).toBe("http://localhost:6767/ns/rakazo%3Abot-123");
     expect(init.method).toBe("DELETE");
     expect(init.redirect).toBe("error");
     vi.unstubAllGlobals();
@@ -215,11 +227,12 @@ describe("deleteSupermemoryContainer", () => {
 });
 
 describe("probeSupermemory", () => {
-  it("succeeds when the container-tags endpoint responds", async () => {
+  it("succeeds when the namespaces endpoint responds", async () => {
     const fetchMock = vi.fn().mockResolvedValue(new Response("[]", { status: 200 }));
     vi.stubGlobal("fetch", fetchMock);
     const result = await probeSupermemory(config);
     expect(result).toEqual({ ok: true });
+    expect(fetchMock.mock.calls[0]![0]).toBe("http://localhost:6767/namespaces?limit=1");
     expect(fetchMock.mock.calls[0]![1].redirect).toBe("error");
     vi.unstubAllGlobals();
   });
